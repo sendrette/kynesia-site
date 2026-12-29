@@ -129,7 +129,14 @@ async function findOrCreateCustomer(payload: CheckoutPayload["customer"]) {
   );
 
   if (found.ok && found.data.data && found.data.data.length > 0) {
-    return { ok: true as const, customerId: found.data.data[0].id };
+    const existingId = found.data.data[0].id;
+    // O webhook localiza o usuário pelo e-mail do cliente no Asaas: mantém igual ao e-mail do checkout/app.
+    // Falha aqui não bloqueia a cobrança.
+    await asaasRequest<AsaasCustomer>(`/customers/${existingId}`, {
+      method: "PUT",
+      body: JSON.stringify({ email: payload.email.trim().toLowerCase() }),
+    });
+    return { ok: true as const, customerId: existingId };
   }
 
   const created = await asaasRequest<AsaasCustomer>("/customers", {
@@ -221,6 +228,8 @@ async function syncUserInSupabase({
     return;
   }
 
+  let authUserIdForLink: string | null = null;
+
   try {
     // 1. Tentar criar usuário no Supabase Auth (caso ainda não exista)
     let authUserId: string | null = null;
@@ -249,6 +258,8 @@ async function syncUserInSupabase({
         authUserId = existingUser.id;
       }
     }
+
+    authUserIdForLink = authUserId;
 
     // 2. Dados de perfil e assinatura
     const nowIso = new Date().toISOString();
@@ -314,6 +325,28 @@ async function syncUserInSupabase({
     }
   } catch (err) {
     console.error("[SUPABASE SYNC ERROR] Falha ao sincronizar usuário no Supabase:", err);
+  }
+
+  // 4. Vincula os IDs do Asaas na tabela 'users' do app (asaas_customer_id / asaas_subscription_id).
+  // É por esses IDs que o webhook do app encontra o usuário e troca o plano. Não altera plano nem status.
+  try {
+    const linkFields: Record<string, string> = { asaas_customer_id: asaasCustomerId };
+    if (subscriptionId) linkFields.asaas_subscription_id = subscriptionId;
+
+    let linked = 0;
+    if (authUserIdForLink) {
+      const { data } = await supabaseAdmin.from("users").update(linkFields).eq("id", authUserIdForLink).select("id");
+      linked = data?.length ?? 0;
+    }
+    if (linked === 0) {
+      const { data } = await supabaseAdmin.from("users").update(linkFields).eq("email", normalizedEmail).select("id");
+      linked = data?.length ?? 0;
+    }
+    if (linked === 0) {
+      console.warn("[SUPABASE] Nenhuma linha em 'users' vinculada aos IDs do Asaas para:", normalizedEmail);
+    }
+  } catch (err) {
+    console.error("[SUPABASE LINK ERROR] Falha ao vincular IDs do Asaas em 'users':", err);
   }
 }
 
